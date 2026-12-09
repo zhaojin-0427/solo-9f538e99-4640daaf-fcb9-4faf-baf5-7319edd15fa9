@@ -462,6 +462,14 @@ class Engine:
                 self.part_sha256 = info["part_sha256"]
             else:
                 self.part_sha256 = sha256_file(self.snapshot_path)
+            snap_size = self.snapshot_path.stat().st_size
+            if snap_size != PART_LEN:
+                self.emit(
+                    "warn",
+                    f"搬迁前副本 {SNAPSHOT_NAME} 尺寸异常：当前 {snap_size} B，"
+                    f"期望 {PART_LEN} B（{PART_LEN // MiB} MiB）；高块号试读与续搬校验将失败，"
+                    "请重置演练环境重建副本",
+                )
             self._snap_fd = os.open(self.snapshot_path, os.O_RDONLY)
             self._ro_disk_fd = os.open(self.disk_path, os.O_RDONLY)
 
@@ -926,7 +934,15 @@ class Engine:
 
         content = os.pread(self._snap_fd, BLOCK_SIZE, b * BLOCK_SIZE)
         if len(content) != BLOCK_SIZE:
-            raise MigrationError("试读块长度异常")
+            # 搬迁前副本被截断/损坏（如 32 MiB 副本只剩 31 MiB）：必须让试读显式失败，
+            # 而不是静默返回短数据/空块，避免页面把残缺内容误当成搬迁前块。
+            snap_size = self.snapshot_path.stat().st_size if self.snapshot_path.exists() else 0
+            raise MigrationError(
+                f"试读块 {b} 失败：搬迁前副本 {SNAPSHOT_NAME} 短读"
+                f"（期望 {BLOCK_SIZE} B，实得 {len(content)} B；副本当前 {snap_size} B，"
+                f"块 {b} 起始偏移 {b * BLOCK_SIZE} B 已超出可读范围 0..{snap_size - 1}）。"
+                "副本可能已被截断或损坏，请重置演练环境重建副本。"
+            )
         sha = hashlib.sha256(content).hexdigest()
         crc = zlib.crc32(content) & 0xFFFFFFFF
 
@@ -981,7 +997,15 @@ class Engine:
             raise MigrationError(f"块号范围 0..{PART_BLOCKS - 1}")
         if self._snap_fd is None:
             raise MigrationError("样盘副本尚未就绪")
-        return os.pread(self._snap_fd, BLOCK_SIZE, b * BLOCK_SIZE)
+        data = os.pread(self._snap_fd, BLOCK_SIZE, b * BLOCK_SIZE)
+        if len(data) != BLOCK_SIZE:
+            snap_size = self.snapshot_path.stat().st_size if self.snapshot_path.exists() else 0
+            raise MigrationError(
+                f"原始块 {b} 下载失败：搬迁前副本 {SNAPSHOT_NAME} 短读"
+                f"（期望 {BLOCK_SIZE} B，实得 {len(data)} B；副本当前 {snap_size} B）。"
+                "副本可能已被截断或损坏，请重置演练环境重建副本。"
+            )
+        return data
 
     # ------------------------------------------------------------ status
     def status(self) -> dict[str, Any]:

@@ -19,6 +19,7 @@ SIGKILL 强停后用写前日志（WAL）从原卷重启续搬，并以逐字节
 | 镜像之外持久盘占用峰值 ≤ 36 MiB，页面报告峰值与累计写入字节 | 后台采样器统计 `data/` 内除样盘镜像外的占用（含跨重启峰值持久化）；页面仪表盘与 `write_bytes_total`（WAL 提交记账，8192×4096=32 MiB） |
 | Docker Compose 启动 | `Dockerfile`（python:3.12-slim + Flask 3.1.3）+ `docker-compose.yml`（端口 5000、`./data:/data`、健康检查） |
 | 交付前核对改动并实跑三类场景 | `scripts/e2e_native.py` 自动跑 A 正常迁移 / B 暂停读块 / C 强停续搬，断言与证据在 `docs/evidence/`；实测记录见 `REPORT.md` |
+| 演练书专项：右移 1 MiB、搬 300 块暂停停机、31 MiB 截断故障、`AUTO_RESUME=false`、恢复中二次强停 | `scripts/e2e_drill.py`（独立端口 5010 / 独立 `data-drill/`）跑 D 截断故障 / E 关自动续搬 / F 二次强停 / G 占用预算，证据在 `docs/evidence-drill/` |
 
 ## 目录结构
 
@@ -32,6 +33,7 @@ Dockerfile              容器镜像
 docker-compose.yml      Compose 编排（5000 端口，./data 卷）
 requirements.txt        Flask==3.1.3
 scripts/e2e_native.py   三场景端到端实测（标准库，自带 SIGKILL/重启）
+scripts/e2e_drill.py    演练书专项实测（shift=1/300 块/31MiB 截断/关自动续搬/二次强停）
 scripts/run_e2e_native.sh  本机实测入口（自动准备 Flask）
 REPORT.md               实现说明、实测记录、未完成项
 data/                   运行期状态（.gitkeep；样盘/副本/WAL 自动生成，已 gitignore）
@@ -73,6 +75,38 @@ docker compose ps
 
 重置：页面“↺ 重置样盘环境”或删除 `./data` 后重启，即可重新开始。
 
+### 演练书专项（右移 1 MiB / 300 块暂停 / 31 MiB 截断 / 关自动续搬 / 二次强停）
+
+`scripts/e2e_drill.py` 用独立端口（默认 5010）与独立数据目录（默认 `data-drill/`）
+逐条复现演练书，不影响上面的三场景基线：
+
+- **D 截断故障**：右移 1 MiB、搬完 300 块自动暂停并 SIGKILL；把
+  `original-partition.bin` 截断到前 31 MiB 后重启。块 `8191`（以及截断区首块
+  `7936`，`7936×4KiB=31MiB`）的网页试读与原始块下载都**显式返回短读错误**
+  （HTTP 400，而不是静默给空块）；边界块 `7935` 与低块号仍可读。点“继续”后
+  进入 `error`：完成校验发现新址 32 MiB 与被截断的 31 MiB 副本 SHA 不一致
+  （首个差异块 7936），**不写 COMPLETE、不误报完成**，WAL 进度保留。
+- **E 关自动续搬（`AUTO_RESUME=false`）+ 完整副本**：用原卷重启后停在
+  `paused`、已提交 300 块；暂停空闲期整盘 SHA 与 WAL 均不变（盘面不变）；
+  试读与原始块下载对 `{0,100,7935,7936,8191}` 全部返回搬迁前完整 4 KiB
+  （块 8191 旧槽已被覆盖但试读仍旧）。点“继续”跑到 `done`、`match=true`，
+  宿主机独立 SHA 核对新址 32 MiB 与搬迁前分区逐字节一致（新起址 9 MiB、
+  腾出 `[8,9)` 1 MiB）。
+- **F 恢复中二次强停**：续搬到约 700 块时再次 SIGKILL，下次启动（关自动续搬）
+  回到与 WAL 完全相同的提交数（不回退、不跳变），再点继续仍能完成并校验通过。
+- **G 占用预算**：应用采样器与独立口径（临时文件也计入、样盘镜像不计）双双
+  确认镜像之外峰值 ≤ 36 MiB（实测 ≈32.95 MiB）。
+
+```bash
+PMD_PYTHONPATH=/path/to/pylibs PMD_SERVER_PYTHON=/usr/bin/python3 \
+    python3 scripts/e2e_drill.py
+# 证据：docs/evidence-drill/summary.json 与 D/E/F/G 各状态快照
+```
+
+> 读路径健壮性：`Engine.read_block()` / `read_block_bytes()` 对 `os.pread`
+> 做了长度校验，搬迁前副本被截断/损坏时试读与原始块下载都会明确报错，
+> 启动引导同时在事件流给出“副本尺寸异常”告警；不会把短数据当成搬迁前块。
+
 ## 本机直接运行（无 Docker 时）
 
 ```bash
@@ -93,6 +127,14 @@ PMD_PYTHONPATH=/path/to/pylibs PMD_SERVER_PYTHON=/usr/bin/python3 \
 
 结果：`docs/evidence/summary.json`（逐条 PASS/FAIL 与计量）、
 `docs/e2e-native-run.log`（完整控制台输出）、`docs/e2e-server*.log`（服务日志）。
+
+演练书专项实测（D 截断故障 / E 关自动续搬 / F 二次强停 / G 占用；独立端口与数据目录）：
+
+```bash
+PMD_PYTHONPATH=/path/to/pylibs PMD_SERVER_PYTHON=/usr/bin/python3 \
+    python3 scripts/e2e_drill.py
+# 结果：docs/evidence-drill/summary.json 与 D/E/F/G 快照
+```
 
 ## HTTP API 速览
 

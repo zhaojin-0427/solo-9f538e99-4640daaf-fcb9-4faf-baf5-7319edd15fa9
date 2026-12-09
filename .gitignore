@@ -1,6 +1,8 @@
 # 运行期生成的样盘与状态（Docker Compose 挂载 ./data）
 data/*
 !data/.gitkeep
+# 演练专用 e2e 的独立数据目录（scripts/e2e_drill.py，默认 data-drill/）
+data-drill/
 
 # Python
 __pycache__/
@@ -13,3 +15,4 @@ venv/
 # 测试日志与临时文件
 *.log
 docs/evidence/
+docs/evidence-drill/
